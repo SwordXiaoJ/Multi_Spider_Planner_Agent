@@ -1,0 +1,10 @@
+venv/
+__pycache__/
+*.pyc
+*.pyo
+face_data/
+detection_history.db
+*.pt
+*.npy
+yolov8n.pt
+.env

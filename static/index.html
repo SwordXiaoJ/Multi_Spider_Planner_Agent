@@ -1,0 +1,602 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PiCrawler Central Controller</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; }
+
+  .header { background: #1e293b; padding: 14px 24px; border-bottom: 1px solid #334155; display: flex; align-items: center; justify-content: space-between; }
+  .header h1 { font-size: 18px; color: #38bdf8; }
+  .header .status { font-size: 12px; color: #94a3b8; display: flex; align-items: center; gap: 6px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; }
+  .dot.online { background: #22c55e; }
+  .dot.busy { background: #f59e0b; }
+  .dot.offline { background: #ef4444; }
+
+  .main { max-width: 1200px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+
+  .panel { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; }
+  .panel-title { font-size: 13px; color: #64748b; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 12px; }
+
+  /* Agent bar */
+  .agents-bar { display: flex; gap: 10px; flex-wrap: wrap; }
+  .agent-chip { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 10px 14px; font-size: 12px; min-width: 200px; max-width: 280px; flex: 1; }
+  .agent-chip .chip-top { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+  .agent-chip .name { font-weight: 600; color: #e2e8f0; }
+  .agent-chip .info { color: #64748b; font-size: 11px; }
+  .agent-chip .status-row { display: flex; justify-content: space-between; color: #94a3b8; font-size: 11px; margin-top: 2px; }
+  .agent-chip .cam-btn { background: #334155; border: none; border-radius: 4px; padding: 3px 8px; color: #94a3b8; font-size: 10px; cursor: pointer; margin-top: 4px; }
+  .agent-chip .cam-btn:hover { background: #475569; color: #e2e8f0; }
+  .agent-chip .camera-preview { width: 100%; height: 150px; object-fit: cover; border-radius: 6px; margin-top: 6px; background: #0f172a; display: none; }
+  .agent-chip .camera-preview.visible { display: block; }
+
+  /* Input */
+  .input-row { display: flex; gap: 8px; }
+  .input-row input { flex: 1; background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 12px 16px; color: #e2e8f0; font-size: 15px; outline: none; }
+  .input-row input:focus { border-color: #38bdf8; }
+  .input-row input::placeholder { color: #475569; }
+  .btn { border: none; border-radius: 8px; padding: 10px 18px; font-size: 13px; font-weight: 600; cursor: pointer; transition: all 0.15s; }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn-send { background: #2563eb; color: white; }
+  .btn-send:hover:not(:disabled) { background: #1d4ed8; }
+
+  /* Two-column layout for commands */
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+
+  /* Mode labels */
+  .mode-label { font-size: 10px; padding: 2px 8px; border-radius: 4px; font-weight: 600; letter-spacing: 0.5px; margin-left: 8px; }
+  .mode-exec { background: #1e3a5f; color: #38bdf8; }
+  .mode-agent { background: #3b1764; color: #c084fc; }
+
+  /* Command grid */
+  .cmd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 6px; }
+  .cmd-btn { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 8px; color: #cbd5e1; cursor: pointer; text-align: center; font-size: 12px; transition: all 0.15s; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .cmd-btn:hover { border-color: #38bdf8; background: #1e3a5f; color: white; }
+  .cmd-btn.agent-cmd:hover { border-color: #a855f7; background: #2e1065; }
+  .cmd-btn .icon { font-size: 18px; }
+  .cmd-btn .label { font-size: 11px; }
+
+  /* Face management row */
+  .face-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .face-btn { background: #0f172a; border: 1px solid #1e293b; border-radius: 6px; padding: 8px 14px; color: #cbd5e1; cursor: pointer; font-size: 12px; transition: all 0.15s; }
+  .face-btn:hover { border-color: #38bdf8; color: white; }
+
+  /* Result */
+  .result-panel { min-height: 200px; }
+  .result-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  .result-header h3 { font-size: 14px; color: #38bdf8; }
+  .badge { font-size: 11px; padding: 3px 10px; border-radius: 20px; font-weight: 500; }
+  .badge.completed { background: #166534; color: #86efac; }
+  .badge.partial { background: #854d0e; color: #fde68a; }
+  .badge.failed { background: #991b1b; color: #fca5a5; }
+  .badge.searching { background: #1e3a5f; color: #38bdf8; animation: pulse 2s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.5; } }
+
+  .result-agent { background: #0f172a; border-radius: 8px; padding: 12px; margin-bottom: 8px; }
+  .result-agent .agent-name { font-weight: 500; color: #38bdf8; margin-bottom: 4px; font-size: 13px; }
+  .result-agent .agent-response { font-size: 12px; color: #94a3b8; white-space: pre-wrap; line-height: 1.5; }
+
+  .result-summary { border-top: 1px solid #334155; padding-top: 12px; margin-top: 12px; }
+  .result-summary h4 { font-size: 12px; color: #64748b; margin-bottom: 6px; }
+  .result-summary p { font-size: 12px; line-height: 1.6; color: #cbd5e1; white-space: pre-wrap; }
+
+  .placeholder { color: #334155; text-align: center; padding: 40px 20px; font-size: 13px; }
+
+  .detection-list { margin-top: 8px; }
+  .detection-item { display: flex; gap: 6px; align-items: center; padding: 3px 8px; background: #1e293b; border-radius: 4px; margin-bottom: 3px; font-size: 11px; }
+  .detection-item .det-label { color: #38bdf8; font-weight: 500; }
+  .detection-item .det-conf { color: #22c55e; }
+  .detection-item .det-pos { color: #94a3b8; }
+
+  .loading { display: flex; align-items: center; gap: 8px; color: #64748b; font-size: 13px; padding: 30px 0; justify-content: center; }
+  .spinner { width: 16px; height: 16px; border: 2px solid #334155; border-top-color: #38bdf8; border-radius: 50%; animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .error-msg { color: #fca5a5; font-size: 12px; padding: 10px; background: #450a0a; border-radius: 6px; }
+
+  /* Mission status bar */
+  .mission-bar { background: #1e1338; border: 1px solid #6d28d9; border-radius: 8px; padding: 10px 16px; display: none; align-items: center; gap: 12px; font-size: 12px; }
+  .mission-bar.active { display: flex; }
+  .mission-bar .mission-info { flex: 1; color: #c084fc; }
+  .mission-bar .mission-stats { color: #94a3b8; }
+  .mission-bar .cancel-btn { background: #dc2626; border: none; border-radius: 4px; padding: 4px 12px; color: white; font-size: 11px; cursor: pointer; }
+  .mission-bar .cancel-btn:hover { background: #b91c1c; }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <h1>PiCrawler Central</h1>
+  <div class="status" id="svcStatus"><span class="dot online"></span> Connected</div>
+</div>
+
+<div class="main">
+  <!-- Agents -->
+  <div class="agents-bar" id="agentsBar"></div>
+
+  <!-- Mission status bar (shown when agent mode mission is active) -->
+  <div class="mission-bar" id="missionBar">
+    <div class="spinner"></div>
+    <div class="mission-info" id="missionInfo">Mission active</div>
+    <div class="mission-stats" id="missionStats"></div>
+    <button class="cancel-btn" onclick="cancelMission()">Cancel</button>
+  </div>
+
+  <!-- Input -->
+  <div class="panel">
+    <div class="input-row">
+      <input type="text" id="promptInput" placeholder="Type a command... (e.g. 'wave', 'detect faces, if found wave, otherwise sit')" />
+      <button class="btn btn-send" id="sendBtn" onclick="sendTask()">Send</button>
+    </div>
+  </div>
+
+  <!-- Commands: two columns -->
+  <div class="two-col">
+    <!-- LEFT: Execute Mode -->
+    <div class="panel">
+      <div class="panel-title">
+        Direct Control
+        <span class="mode-label mode-exec">Execute Mode</span>
+      </div>
+      <div class="cmd-grid" id="execGrid"></div>
+    </div>
+
+    <!-- RIGHT: Agent Mode -->
+    <div class="panel">
+      <div class="panel-title">
+        Detect / Search
+        <span class="mode-label mode-agent">Agent Mode</span>
+      </div>
+      <div class="cmd-grid" id="agentGrid"></div>
+    </div>
+  </div>
+
+  <!-- Face management -->
+  <div class="panel">
+    <div class="panel-title">Face Registry</div>
+    <div class="face-row">
+      <button class="face-btn" onclick="registerFace()">Register Face</button>
+      <button class="face-btn" onclick="listFaces()">List Faces</button>
+      <button class="face-btn" onclick="matchFaces()">Match Now</button>
+      <button class="face-btn" onclick="startMission()">Find Person</button>
+    </div>
+  </div>
+
+  <!-- Result -->
+  <div class="panel result-panel">
+    <div class="panel-title">Result</div>
+    <div id="resultArea">
+      <div class="placeholder">Send a command to see results here</div>
+    </div>
+  </div>
+</div>
+
+<script>
+const API = '';
+
+// ============================================
+// Quick Commands — split by mode
+// ============================================
+const EXEC_CMDS = [
+  { icon: '\u{1F9CD}', label: 'Stand Up', prompt: 'Stand up' },
+  { icon: '\u{1F9CE}', label: 'Sit Down', prompt: 'Sit down' },
+  { icon: '\u2B06', label: 'Forward', prompt: 'Move forward' },
+  { icon: '\u2B07', label: 'Backward', prompt: 'Go back' },
+  { icon: '\u2B05', label: 'Turn Left', prompt: 'Turn left' },
+  { icon: '\u27A1', label: 'Turn Right', prompt: 'Turn right' },
+  { icon: '\u23F9', label: 'Stop', prompt: 'Stop' },
+  { icon: '\u{1F44B}', label: 'Wave', prompt: 'Wave' },
+  { icon: '\u{1F57A}', label: 'Dance', prompt: 'Dance' },
+  { icon: '\u{1F4AA}', label: 'Push Up', prompt: 'Do push ups' },
+];
+
+const AGENT_CMDS = [
+  { icon: '\u{1F9D1}', label: 'Detect Faces', prompt: 'Detect faces, if found wave, otherwise sit' },
+  { icon: '\u{1F4E6}', label: 'Detect Objects', prompt: 'Detect any objects, report what you see' },
+  { icon: '\u{1F6A8}', label: 'Patrol', prompt: 'Patrol the area and report all detections' },
+];
+
+function renderCommands() {
+  const execGrid = document.getElementById('execGrid');
+  const agentGrid = document.getElementById('agentGrid');
+
+  execGrid.innerHTML = '';
+  agentGrid.innerHTML = '';
+
+  for (const cmd of EXEC_CMDS) {
+    const btn = document.createElement('button');
+    btn.className = 'cmd-btn';
+    btn.innerHTML = `<span class="icon">${cmd.icon}</span><span class="label">${cmd.label}</span>`;
+    btn.onclick = () => quickSend(cmd.prompt);
+    execGrid.appendChild(btn);
+  }
+
+  for (const cmd of AGENT_CMDS) {
+    const btn = document.createElement('button');
+    btn.className = 'cmd-btn agent-cmd';
+    btn.innerHTML = `<span class="icon">${cmd.icon}</span><span class="label">${cmd.label}</span>`;
+    btn.onclick = () => quickSend(cmd.prompt);
+    agentGrid.appendChild(btn);
+  }
+}
+
+function quickSend(prompt) {
+  document.getElementById('promptInput').value = prompt;
+  document.getElementById('promptInput').focus();
+}
+
+renderCommands();
+
+// ============================================
+// Agents
+// ============================================
+const agentHosts = {};
+let taskRunning = false;
+
+async function loadAgents() {
+  try {
+    const resp = await fetch(`${API}/api/agents`);
+    const data = await resp.json();
+    const bar = document.getElementById('agentsBar');
+
+    for (const a of data.agents) {
+      agentHosts[a.id] = a.host;
+      const isOnline = a.status === 'online';
+      const mode = isOnline ? (a.mock_mode ? 'mock' : 'live') : '';
+      let existing = document.getElementById(`card-${a.id}`);
+
+      if (!existing) {
+        existing = document.createElement('div');
+        existing.className = 'agent-chip';
+        existing.id = `card-${a.id}`;
+        existing.innerHTML = `
+          <div class="chip-top">
+            <span class="dot" id="dot-${a.id}"></span>
+            <span class="name">${a.id}</span>
+            <span class="info" id="info-${a.id}"></span>
+          </div>
+          <div id="status-${a.id}"></div>
+          <div id="cam-area-${a.id}"></div>
+        `;
+        bar.appendChild(existing);
+      }
+
+      const isBusy = isOnline && a.busy;
+      const dotClass = isBusy ? 'busy' : (isOnline ? 'online' : 'offline');
+      document.getElementById(`dot-${a.id}`).className = `dot ${dotClass}`;
+      const busyLabel = isBusy ? ` [${a.current_task || 'busy'}]` : '';
+      document.getElementById(`info-${a.id}`).textContent = `${a.host} ${mode ? '(' + mode + ')' : ''}${busyLabel}`;
+
+      const statusDiv = document.getElementById(`status-${a.id}`);
+      if (isOnline) {
+        try {
+          const sResp = await fetch(`${API}/api/agents/${a.id}/status`);
+          const s = await sResp.json();
+          if (!s.error) {
+            const uptime = s.uptime_s != null ? `${Math.floor(s.uptime_s / 60)}m ${Math.floor(s.uptime_s % 60)}s` : '?';
+            statusDiv.innerHTML = `
+              <div class="status-row"><span>Posture:</span><span>${s.standing ? 'Standing' : 'Sitting'}</span></div>
+              <div class="status-row"><span>Uptime:</span><span>${uptime}</span></div>
+              <div class="status-row"><span>Mission:</span><span>${s.mission_active ? 'Active' : 'Idle'}</span></div>
+            `;
+          }
+        } catch (e) { statusDiv.innerHTML = ''; }
+      } else {
+        statusDiv.innerHTML = '';
+      }
+
+      const camArea = document.getElementById(`cam-area-${a.id}`);
+      if (!document.getElementById(`cam-btn-${a.id}`)) {
+        camArea.innerHTML = `
+          <button class="cam-btn" id="cam-btn-${a.id}" onclick="toggleCamera('${a.id}')">Camera</button>
+          <img class="camera-preview" id="cam-${a.id}" />
+        `;
+      }
+    }
+
+    document.getElementById('svcStatus').innerHTML = `<span class="dot online"></span> ${data.online_count}/${data.total_count} online`;
+  } catch (e) {
+    document.getElementById('svcStatus').innerHTML = '<span class="dot offline"></span> Disconnected';
+  }
+}
+
+function toggleCamera(agentId) {
+  const img = document.getElementById(`cam-${agentId}`);
+  const btn = document.getElementById(`cam-btn-${agentId}`);
+  const host = agentHosts[agentId];
+  if (!img || !btn || !host) return;
+
+  if (img.classList.contains('visible')) {
+    img.src = '';
+    img.classList.remove('visible');
+    btn.textContent = 'Camera';
+  } else {
+    img.src = `${API}/api/stream/${agentId}`;
+    img.classList.add('visible');
+    btn.textContent = 'Hide';
+  }
+}
+
+// ============================================
+// Send Task
+// ============================================
+async function sendTask() {
+  const prompt = document.getElementById('promptInput').value.trim();
+  if (!prompt) return;
+
+  const btn = document.getElementById('sendBtn');
+  const area = document.getElementById('resultArea');
+  btn.disabled = true;
+  btn.textContent = '...';
+  taskRunning = true;
+  area.innerHTML = '<div class="loading"><div class="spinner"></div>Executing...</div>';
+
+  try {
+    const resp = await fetch(`${API}/api/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt }),
+    });
+    const data = await resp.json();
+    renderResult(data);
+
+    // If result contains an active mission, start polling
+    if (data.results) {
+      for (const r of data.results) {
+        const mission = r.structured && r.structured.mission;
+        if (mission && (mission.status === 'searching' || mission.status === 'completed')) {
+          pollMissionStatus(mission.mission_id);
+        }
+      }
+    }
+  } catch (e) {
+    area.innerHTML = `<div class="error-msg">Request failed: ${e.message}</div>`;
+  }
+
+  btn.disabled = false;
+  btn.textContent = 'Send';
+  taskRunning = false;
+  loadAgents();
+}
+
+function renderResult(data) {
+  const area = document.getElementById('resultArea');
+  let html = `<div class="result-header"><h3>Result</h3><span class="badge ${data.status}">${data.status}</span></div>`;
+
+  if (data.results && data.results.length > 0) {
+    data.results.forEach(r => {
+      html += `<div class="result-agent">
+        <div class="agent-name">${r.agent_id || '?'} <span style="color:${r.status === 'success' ? '#22c55e' : '#ef4444'}">[${r.status}]</span></div>
+        <div class="agent-response">${r.response || r.error || 'No response'}</div>
+        ${renderStructured(r.structured)}
+      </div>`;
+    });
+  } else if (data.error) {
+    html += `<div class="error-msg">${data.error}</div>`;
+  }
+
+  if (data.summary) {
+    html += `<div class="result-summary"><h4>Summary</h4><p>${data.summary}</p></div>`;
+  }
+
+  area.innerHTML = html;
+}
+
+function renderStructured(structured) {
+  if (!structured) return '';
+  let html = '';
+
+  if (structured.detections && structured.detections.length > 0) {
+    html += '<div class="detection-list">';
+    structured.detections.slice(0, 10).forEach((d, i) => {
+      html += `<div class="detection-item">
+        <span class="det-label">#${i+1} ${d.label || '?'}</span>
+        <span class="det-conf">${(d.confidence * 100).toFixed(0)}%</span>
+      </div>`;
+    });
+    if (structured.detections.length > 10) {
+      html += `<div style="font-size:11px;color:#475569;padding:4px 8px">+${structured.detections.length - 10} more</div>`;
+    }
+    html += '</div>';
+  }
+
+  const mission = structured.mission;
+  if (mission) {
+    html += `<div style="margin-top:8px;font-size:11px;color:#475569">
+      Frames: ${mission.frames_analyzed} | Time: ${mission.elapsed_s}s | Pushes: ${mission.observations_pushed}
+    </div>`;
+  }
+
+  return html;
+}
+
+// ============================================
+// Mission status polling
+// ============================================
+let activePoll = null;
+
+async function pollMissionStatus(missionId) {
+  if (activePoll) clearInterval(activePoll);
+
+  const bar = document.getElementById('missionBar');
+  bar.classList.add('active');
+
+  activePoll = setInterval(async () => {
+    try {
+      const resp = await fetch(`${API}/api/mission/active`);
+      const data = await resp.json();
+      const mission = (data.missions || []).find(m => m.mission_id === missionId);
+
+      if (!mission) {
+        clearInterval(activePoll);
+        activePoll = null;
+        bar.classList.remove('active');
+        loadAgents();
+        return;
+      }
+
+      document.getElementById('missionInfo').textContent =
+        `Mission ${missionId.slice(0,8)} | ${mission.target_type}${mission.target_name ? ':' + mission.target_name : ''}`;
+      document.getElementById('missionStats').textContent =
+        `${mission.frames_analyzed} frames | ${mission.elapsed_s}s | ${mission.observations_pushed} pushes`;
+
+      if (mission.status === 'completed' || mission.status === 'failed' || mission.status === 'cancelled') {
+        clearInterval(activePoll);
+        activePoll = null;
+        bar.classList.remove('active');
+
+        let msg = `Mission ${mission.status}!\nFrames: ${mission.frames_analyzed} | Time: ${mission.elapsed_s}s | Pushes: ${mission.observations_pushed}`;
+        if (mission.match_result) {
+          msg += `\nFirst match: ${mission.match_result.label} (${(mission.match_result.confidence*100).toFixed(1)}%)`;
+        }
+        if (mission.error) msg += `\nError: ${mission.error}`;
+        showResult({ summary: msg });
+        loadAgents();
+      }
+    } catch (e) {
+      clearInterval(activePoll);
+      activePoll = null;
+      bar.classList.remove('active');
+    }
+  }, 2000);
+}
+
+// ============================================
+// Face Registry & Mission
+// ============================================
+function showResult(data) {
+  const area = document.getElementById('resultArea');
+  const summary = (data.summary || '').replace(/\n/g, '<br>');
+  let html = `<div style="padding:10px;font-size:13px;line-height:1.6;color:#e2e8f0">${summary}</div>`;
+  if (data.error) html += `<div class="error-msg">${data.error}</div>`;
+  area.innerHTML = html;
+}
+
+async function registerFace() {
+  const name = prompt('Enter person name to register:');
+  if (!name) return;
+
+  const onlineAgent = Object.keys(agentHosts)[0];
+  const agentParam = onlineAgent ? `&agent_id=${onlineAgent}` : '';
+
+  showResult({ summary: `Capturing face for "${name}"...` });
+  try {
+    const resp = await fetch(`${API}/api/faces/register?name=${encodeURIComponent(name)}${agentParam}`, { method: 'POST' });
+    const data = await resp.json();
+    if (data.status === 'ok') {
+      showResult({ summary: `Face "${name}" registered successfully!` });
+    } else {
+      showResult({ summary: `Registration failed: ${data.message || data.error}`, error: data.error });
+    }
+  } catch (e) {
+    showResult({ summary: `Error: ${e.message}`, error: e.message });
+  }
+}
+
+async function listFaces() {
+  try {
+    const resp = await fetch(`${API}/api/faces`);
+    const data = await resp.json();
+    const faces = data.faces || [];
+    if (faces.length === 0) {
+      showResult({ summary: 'No faces registered. Use "Register Face" to add one.' });
+    } else {
+      const list = faces.map(f => `- ${f.name} (${f.registered_at || 'unknown'})`).join('\n');
+      showResult({ summary: `Registered faces (${faces.length}):\n${list}` });
+    }
+  } catch (e) {
+    showResult({ summary: `Error: ${e.message}`, error: e.message });
+  }
+}
+
+async function matchFaces() {
+  const onlineAgent = Object.keys(agentHosts)[0];
+  const agentParam = onlineAgent ? `?agent_id=${onlineAgent}` : '';
+
+  showResult({ summary: 'Matching faces...' });
+  try {
+    const resp = await fetch(`${API}/api/faces/match${agentParam}`, { method: 'POST' });
+    const data = await resp.json();
+    if (data.error) { showResult({ summary: `Failed: ${data.error}` }); return; }
+    const matches = data.matches || [];
+    if (matches.length === 0) {
+      showResult({ summary: `No matches. ${data.registered_count} faces in registry.` });
+    } else {
+      const list = matches.map(m => `- ${m.name} (${(m.similarity*100).toFixed(1)}%)`).join('\n');
+      showResult({ summary: `${matches.length} match(es):\n${list}` });
+    }
+  } catch (e) {
+    showResult({ summary: `Error: ${e.message}` });
+  }
+}
+
+async function startMission() {
+  let faces = [];
+  try {
+    const fResp = await fetch(`${API}/api/faces`);
+    faces = (await fResp.json()).faces || [];
+  } catch (e) {}
+
+  if (faces.length === 0) {
+    showResult({ summary: 'No faces registered. Register a face first.' });
+    return;
+  }
+
+  const target = prompt(`Registered: ${faces.map(f=>f.name).join(', ')}\nEnter person name to find:`);
+  if (!target) return;
+
+  const onlineAgent = Object.keys(agentHosts)[0];
+  const agentParam = onlineAgent ? `&agent_id=${onlineAgent}` : '';
+
+  showResult({ summary: `Starting mission: find "${target}"...` });
+  try {
+    const resp = await fetch(
+      `${API}/api/mission/start?target_name=${encodeURIComponent(target)}${agentParam}`,
+      { method: 'POST' }
+    );
+    const data = await resp.json();
+    if (data.error) {
+      showResult({ summary: `Failed: ${data.error}` });
+    } else {
+      showResult({ summary: `Mission started: ${data.mission_id}\nSearching for "${target}"...` });
+      pollMissionStatus(data.mission_id);
+    }
+  } catch (e) {
+    showResult({ summary: `Error: ${e.message}` });
+  }
+}
+
+async function cancelMission() {
+  try {
+    const resp = await fetch(`${API}/api/mission/active`);
+    const missions = (await resp.json()).missions || [];
+    if (missions.length === 0) {
+      showResult({ summary: 'No active missions.' });
+      return;
+    }
+    for (const m of missions) {
+      await fetch(`${API}/api/mission/${m.mission_id}/cancel`, { method: 'POST' });
+    }
+    showResult({ summary: `Cancelled ${missions.length} mission(s).` });
+    document.getElementById('missionBar').classList.remove('active');
+    if (activePoll) { clearInterval(activePoll); activePoll = null; }
+  } catch (e) {
+    showResult({ summary: `Error: ${e.message}` });
+  }
+}
+
+// ============================================
+// Init
+// ============================================
+document.getElementById('promptInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') sendTask();
+});
+
+loadAgents();
+setInterval(loadAgents, 10000);
+</script>
+</body>
+</html>
