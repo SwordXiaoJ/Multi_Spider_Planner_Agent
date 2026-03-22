@@ -57,7 +57,7 @@ class Step(BaseModel):
     - Agent Mode: task_type=agent, Central detects + Pi's LLM decides actions"""
     task_type: str = Field(description="direct_control or agent")
     target_type: str = Field(default="none", description="face, color, qr_code, object, any, or none")
-    search_pattern: str = Field(default="stationary", description="stationary, lawnmower, spiral, expanding_square")
+    search_pattern: str = Field(default="stationary", description="'stationary' (stay in place) or 'patrol' (move while detecting)")
     action: str = Field(default="none", description="Control action from the robot's supported actions list, or 'none'")
     description: str = Field(description="One-line description")
     target_name: str = Field(default="", description="For face search: specific person name to find")
@@ -167,7 +167,7 @@ _PARSE_PROMPT = (
     "    object — YOLO object detection (use for 'detect person/people/cat/car/...')\n"
     "  search_pattern:\n"
     "    stationary — robot stays in place and detects\n"
-    "    lawnmower / spiral / expanding_square — robot patrols while detecting\n"
+    "    patrol — robot moves while detecting\n"
     "  target_name: (optional, for finding a specific person)\n\n"
     "═══════════════════════════════════════════════\n"
     "CRITICAL RULES\n"
@@ -195,9 +195,9 @@ _PARSE_PROMPT = (
     "  'Detect person, if found wave' → [{task_type: 'agent', target_type: 'object', search_pattern: 'stationary', report_all: false}]\n"
     "  'Detect faces, if found wave' → [{task_type: 'agent', target_type: 'face', search_pattern: 'stationary', report_all: false}]\n"
     "  'Detect any objects, report what you see' → [{task_type: 'agent', target_type: 'any', search_pattern: 'stationary', report_all: true}]\n"
-    "  'Search for faces' → [{task_type: 'agent', target_type: 'face', search_pattern: 'lawnmower', report_all: false}]\n"
-    "  'Patrol the area and report all detections' → [{task_type: 'agent', target_type: 'any', search_pattern: 'lawnmower', report_all: true}]\n"
-    "  'Find John' → [{task_type: 'agent', target_type: 'face', target_name: 'John', search_pattern: 'lawnmower', report_all: false}]"
+    "  'Search for faces' → [{task_type: 'agent', target_type: 'face', search_pattern: 'patrol', report_all: false}]\n"
+    "  'Patrol the area and report all detections' → [{task_type: 'agent', target_type: 'any', search_pattern: 'patrol', report_all: true}]\n"
+    "  'Find John' → [{task_type: 'agent', target_type: 'face', target_name: 'John', search_pattern: 'patrol', report_all: false}]"
 )
 
 
@@ -205,7 +205,6 @@ def _build_parse_prompt(online_agents: list[dict]) -> str:
     """Build parse prompt, injecting actual capabilities from discovered agents."""
     # Collect capabilities from all online agents
     all_actions = set()
-    all_search_patterns = set()
     all_target_types = set()
     has_caps = False
 
@@ -218,10 +217,6 @@ def _build_parse_prompt(online_agents: list[dict]) -> str:
             name = a if isinstance(a, str) else a.get("name", "")
             if name:
                 all_actions.add(name)
-        for sp in caps.get("search_patterns", []):
-            name = sp if isinstance(sp, str) else sp.get("name", "")
-            if name:
-                all_search_patterns.add(name)
         for dt in caps.get("detect_types", caps.get("target_types", [])):
             name = dt if isinstance(dt, str) else dt.get("name", "")
             if name:
@@ -233,10 +228,9 @@ def _build_parse_prompt(online_agents: list[dict]) -> str:
 
     # Build dynamic sections
     actions_str = ", ".join(sorted(all_actions)) if all_actions else "forward, backward, turn_left, turn_right, stand_up, sit_down, stop, push_up, wave, look_left, look_right, look_up, look_down, dance"
-    patterns_str = ", ".join(sorted(all_search_patterns)) if all_search_patterns else "lawnmower, spiral, expanding_square"
     targets_str = ", ".join(sorted(all_target_types)) if all_target_types else "face, color, qr_code, object, any"
 
-    logger.info(f"Building parse prompt with capabilities: actions=[{actions_str}], patterns=[{patterns_str}], targets=[{targets_str}]")
+    logger.info(f"Building parse prompt with capabilities: actions=[{actions_str}], targets=[{targets_str}]")
 
     return (
         "You are a task planner for a multi-robot spider (PiCrawler) system.\n\n"
@@ -262,7 +256,7 @@ def _build_parse_prompt(online_agents: list[dict]) -> str:
         f"    (supported: {targets_str})\n"
         "  search_pattern:\n"
         "    stationary — robot stays in place and detects\n"
-        f"    {patterns_str} — robot patrols while detecting\n"
+        "    patrol — robot moves while detecting\n"
         "  target_name: (optional, for finding a specific person)\n\n"
         "═══════════════════════════════════════════════\n"
         "CRITICAL RULES\n"
@@ -290,9 +284,9 @@ def _build_parse_prompt(online_agents: list[dict]) -> str:
         "  'Detect person, if found wave' → [{task_type: 'agent', target_type: 'object', search_pattern: 'stationary', report_all: false}]\n"
         "  'Detect faces, if found wave' → [{task_type: 'agent', target_type: 'face', search_pattern: 'stationary', report_all: false}]\n"
         "  'Detect any objects, report what you see' → [{task_type: 'agent', target_type: 'any', search_pattern: 'stationary', report_all: true}]\n"
-        "  'Search for faces' → [{task_type: 'agent', target_type: 'face', search_pattern: 'lawnmower', report_all: false}]\n"
-        "  'Patrol the area and report all detections' → [{task_type: 'agent', target_type: 'any', search_pattern: 'lawnmower', report_all: true}]\n"
-        "  'Find John' → [{task_type: 'agent', target_type: 'face', target_name: 'John', search_pattern: 'lawnmower', report_all: false}]"
+        "  'Search for faces' → [{task_type: 'agent', target_type: 'face', search_pattern: 'patrol', report_all: false}]\n"
+        "  'Patrol the area and report all detections' → [{task_type: 'agent', target_type: 'any', search_pattern: 'patrol', report_all: true}]\n"
+        "  'Find John' → [{task_type: 'agent', target_type: 'face', target_name: 'John', search_pattern: 'patrol', report_all: false}]"
     )
 
 
@@ -457,15 +451,8 @@ def _fallback_intent(prompt: str) -> dict:
 
         if any(kw in part for kw in ["detect", "look", "observe"]):
             pattern = "stationary"
-        elif any(kw in part for kw in ["search", "patrol", "find"]):
-            if "spiral" in part:
-                pattern = "spiral"
-            elif "expanding" in part or "square" in part:
-                pattern = "expanding_square"
-            else:
-                pattern = "lawnmower"
         else:
-            pattern = "lawnmower"
+            pattern = "patrol"
 
         is_report = any(kw in part for kw in ["report", "observe", "what do you see", "look around"])
         steps.append({
@@ -481,7 +468,7 @@ def _fallback_intent(prompt: str) -> dict:
         steps.append({
             "task_type": "agent",
             "target_type": "object",
-            "search_pattern": "lawnmower",
+            "search_pattern": "patrol",
             "action": "none",
             "description": prompt,
         })
@@ -649,7 +636,7 @@ async def execute_task(state: PlannerState) -> dict:
         steps = [{
             "task_type": "agent",
             "target_type": "object",
-            "search_pattern": "lawnmower",
+            "search_pattern": "patrol",
             "action": "none",
             "description": prompt,
         }]
@@ -690,7 +677,7 @@ async def execute_task(state: PlannerState) -> dict:
 async def _execute_agent(agent: dict, steps: list[dict], task_goal: str, messages_log: list) -> dict:
     """Agent Mode: Central watches stream, pushes observations to Pi.
     Pi's LLM decides ALL actions based on observations + task_goal.
-    search_pattern controls whether Pi moves (lawnmower/spiral/...) or stays still (stationary)."""
+    search_pattern controls whether Pi moves ('patrol') or stays still ('stationary')."""
     import uuid
     from .detection_engine import SearchMission, run_search_mission
 
@@ -698,9 +685,6 @@ async def _execute_agent(agent: dict, steps: list[dict], task_goal: str, message
     target_type = agent_step.get("target_type", "any")
     target_name = agent_step.get("target_name", "")
     search_pattern = agent_step.get("search_pattern", "stationary")
-    valid_patterns = {"stationary", "lawnmower", "spiral", "expanding_square"}
-    if search_pattern not in valid_patterns:
-        search_pattern = "stationary"
     report_all = agent_step.get("report_all", False)
 
     mission = SearchMission(

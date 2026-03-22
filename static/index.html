@@ -30,8 +30,10 @@
   .agent-chip .status-row { display: flex; justify-content: space-between; color: #94a3b8; font-size: 11px; margin-top: 2px; }
   .agent-chip .cam-btn { background: #334155; border: none; border-radius: 4px; padding: 3px 8px; color: #94a3b8; font-size: 10px; cursor: pointer; margin-top: 4px; }
   .agent-chip .cam-btn:hover { background: #475569; color: #e2e8f0; }
-  .agent-chip .camera-preview { width: 100%; height: 150px; object-fit: cover; border-radius: 6px; margin-top: 6px; background: #0f172a; display: none; }
-  .agent-chip .camera-preview.visible { display: block; }
+  .agent-chip .cam-wrap { position: relative; width: 100%; margin-top: 6px; display: none; }
+  .agent-chip .cam-wrap.visible { display: block; }
+  .agent-chip .camera-preview { width: 100%; height: 150px; object-fit: cover; border-radius: 6px; background: #0f172a; display: block; }
+  .agent-chip .cam-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 150px; pointer-events: none; border-radius: 6px; }
 
   /* Input */
   .input-row { display: flex; gap: 8px; }
@@ -196,7 +198,8 @@ const EXEC_CMDS = [
 const AGENT_CMDS = [
   { icon: '\u{1F9D1}', label: 'Detect Faces', prompt: 'Detect faces, if found wave, otherwise sit' },
   { icon: '\u{1F4E6}', label: 'Detect Objects', prompt: 'Detect any objects, report what you see' },
-  { icon: '\u{1F6A8}', label: 'Patrol', prompt: 'Patrol the area and report all detections' },
+  { icon: '\u{1F50D}', label: 'Patrol Report', prompt: 'Patrol the area and report all detections' },
+  { icon: '\u{1F34E}', label: 'Patrol Action', prompt: 'Patrol the area, if detect an apple, wave' },
 ];
 
 function renderCommands() {
@@ -292,7 +295,10 @@ async function loadAgents() {
       if (!document.getElementById(`cam-btn-${a.id}`)) {
         camArea.innerHTML = `
           <button class="cam-btn" id="cam-btn-${a.id}" onclick="toggleCamera('${a.id}')">Camera</button>
-          <img class="camera-preview" id="cam-${a.id}" />
+          <div class="cam-wrap" id="cam-wrap-${a.id}">
+            <img class="camera-preview" id="cam-${a.id}" />
+            <canvas class="cam-overlay" id="cam-canvas-${a.id}"></canvas>
+          </div>
         `;
       }
     }
@@ -303,21 +309,88 @@ async function loadAgents() {
   }
 }
 
+const _detectionSSEs = {};
+
 function toggleCamera(agentId) {
+  const wrap = document.getElementById(`cam-wrap-${agentId}`);
   const img = document.getElementById(`cam-${agentId}`);
   const btn = document.getElementById(`cam-btn-${agentId}`);
   const host = agentHosts[agentId];
-  if (!img || !btn || !host) return;
+  if (!wrap || !img || !btn || !host) return;
 
-  if (img.classList.contains('visible')) {
+  if (wrap.classList.contains('visible')) {
     img.src = '';
-    img.classList.remove('visible');
+    wrap.classList.remove('visible');
     btn.textContent = 'Camera';
+    // Stop detection overlay SSE
+    if (_detectionSSEs[agentId]) {
+      _detectionSSEs[agentId].close();
+      delete _detectionSSEs[agentId];
+    }
   } else {
     img.src = `${API}/api/stream/${agentId}`;
-    img.classList.add('visible');
+    wrap.classList.add('visible');
     btn.textContent = 'Hide';
+    // Start detection overlay SSE
+    startDetectionOverlay(agentId);
   }
+}
+
+function startDetectionOverlay(agentId) {
+  if (_detectionSSEs[agentId]) _detectionSSEs[agentId].close();
+
+  const canvas = document.getElementById(`cam-canvas-${agentId}`);
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+
+  const sse = new EventSource(`${API}/api/detections/stream/${agentId}`);
+  _detectionSSEs[agentId] = sse;
+
+  sse.onmessage = (e) => {
+    try {
+      const data = JSON.parse(e.data);
+      const dets = data.detections || [];
+      const srcW = data.image_width || 640;
+      const srcH = data.image_height || 480;
+
+      // Match canvas size to displayed element
+      const rect = canvas.getBoundingClientRect();
+      canvas.width = rect.width;
+      canvas.height = rect.height;
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      const scaleX = canvas.width / srcW;
+      const scaleY = canvas.height / srcH;
+
+      for (const det of dets) {
+        if (!det.bbox) continue;
+        const { x1, y1, x2, y2 } = det.bbox;
+        const dx = x1 * scaleX;
+        const dy = y1 * scaleY;
+        const dw = (x2 - x1) * scaleX;
+        const dh = (y2 - y1) * scaleY;
+
+        // Draw box
+        ctx.strokeStyle = '#00ff00';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(dx, dy, dw, dh);
+
+        // Draw label
+        const label = `${det.label} ${(det.confidence * 100).toFixed(0)}%`;
+        ctx.font = `${Math.max(10, canvas.height / 15)}px monospace`;
+        const textW = ctx.measureText(label).width;
+        ctx.fillStyle = 'rgba(0,0,0,0.6)';
+        ctx.fillRect(dx, dy - parseInt(ctx.font) - 2, textW + 4, parseInt(ctx.font) + 4);
+        ctx.fillStyle = '#00ff00';
+        ctx.fillText(label, dx + 2, dy - 4);
+      }
+    } catch (err) {}
+  };
+
+  sse.onerror = () => {
+    // Auto-reconnect is built into EventSource
+  };
 }
 
 // ============================================

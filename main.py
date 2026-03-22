@@ -4,7 +4,7 @@ import signal
 
 import uvicorn
 
-from Multi_Spider_Center.config import GATEWAY_PORT
+from Multi_Spider_Planner_Agent.config import GATEWAY_PORT
 
 logging.basicConfig(
     level=logging.INFO,
@@ -33,7 +33,7 @@ def main():
     signal.signal(signal.SIGINT, _handle_sigint)
 
     uvicorn.run(
-        "Multi_Spider_Center.gateway:app",
+        "Multi_Spider_Planner_Agent.gateway:app",
         host="0.0.0.0",
         port=GATEWAY_PORT,
         reload=False,
@@ -49,7 +49,7 @@ def _uvicorn_log_config():
     config = copy.deepcopy(LOGGING_CONFIG)
     config["filters"] = {
         "skip_polls": {
-            "()": "Multi_Spider_Center.main.PollFilter",
+            "()": "Multi_Spider_Planner_Agent.main.PollFilter",
         },
     }
     config["handlers"]["access"]["filters"] = ["skip_polls"]

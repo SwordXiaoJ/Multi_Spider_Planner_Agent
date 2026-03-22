@@ -50,7 +50,7 @@ def _get_central_ip() -> str:
 FRAME_INTERVAL = 0.5
 # Max time for a search mission before timeout (seconds)
 MISSION_TIMEOUT_STATIONARY = 20
-MISSION_TIMEOUT_PATROL = 60
+MISSION_TIMEOUT_PATROL = 180
 # MJPEG stream read timeout
 STREAM_READ_TIMEOUT = 5
 # Pi camera stream port (remote_stream.py runs on this port)
@@ -69,7 +69,7 @@ class SearchMission:
     target_type: str = "any"           # face, object, color, qr_code, any
     target_name: str = ""              # for face: specific person name
     task_goal: str = ""                # full user intent — Pi uses this for LLM decisions
-    search_pattern: str = "lawnmower"
+    search_pattern: str = "patrol"
     report_all: bool = False            # True = observe/report task, push all detections
     threshold: float = 0.7             # face similarity threshold / YOLO confidence
     status: str = "pending"            # pending, searching, completed, failed, cancelled
@@ -127,6 +127,10 @@ _active_tasks: dict[str, asyncio.Task] = {}
 
 # Latest annotated JPEG per agent (for stream overlay)
 _latest_annotated: dict[str, bytes] = {}
+# Latest YOLO detection results per agent (for frontend canvas overlay)
+_latest_detections: dict[str, list] = {}
+# Event to notify stream subscribers when a new annotated frame is available
+_frame_events: dict[str, asyncio.Event] = {}
 
 
 async def _grab_frame_from_stream(host: str, port: int = CAMERA_PORT) -> Optional[bytes]:
@@ -339,10 +343,11 @@ async def run_search_mission(mission: SearchMission) -> dict:
                     "target_name": mission.target_name,
                     "search_pattern": mission.search_pattern,
                     "action": "none",
-                    "description": f"Patrol ({mission.search_pattern})",
+                    "description": "Patrol",
                 }],
                 "total_steps": 1,
                 "central_detection": True,
+                "search_pattern": mission.search_pattern,
                 "task_goal": mission.task_goal,
                 "mission_id": mission.mission_id,
                 "callback_url": callback_url,
@@ -356,7 +361,7 @@ async def run_search_mission(mission: SearchMission) -> dict:
 
             patrol_task = asyncio.create_task(
                 client.send_task(mission.host, mission.port,
-                                 f"Patrol {mission.search_pattern}", patrol_metadata)
+                                 "Patrol", patrol_metadata)
             )
             await asyncio.sleep(1.0)
         else:
@@ -384,68 +389,107 @@ async def run_search_mission(mission: SearchMission) -> dict:
 
         # Step 2: Continuously analyze frames and push observations
         timeout = MISSION_TIMEOUT_STATIONARY if is_stationary else MISSION_TIMEOUT_PATROL
-        while not mission.is_cancelled and not mission.is_completed_by_pi:
+        stream_url = f"http://{mission.host}:{CAMERA_PORT}/mjpg"
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(
+            connect=5, read=10, write=5, pool=5
+        )) as stream_client:
+          while not mission.is_cancelled and not mission.is_completed_by_pi:
             if time.time() - mission.start_time > timeout:
                 mission.status = "failed"
                 mission.error = "Mission timeout"
                 logger.warning(f"Mission {mission.mission_id}: timeout after {timeout}s")
                 break
 
-            frame = await _grab_frame_from_stream(mission.host, CAMERA_PORT)
-            if frame is None:
-                await asyncio.sleep(FRAME_INTERVAL)
-                continue
+            try:
+                async with stream_client.stream("GET", stream_url) as resp:
+                    buf = b""
+                    async for chunk in resp.aiter_bytes(chunk_size=4096):
+                        if mission.is_cancelled or mission.is_completed_by_pi:
+                            break
+                        if time.time() - mission.start_time > timeout:
+                            break
 
-            mission.frames_analyzed += 1
+                        buf += chunk
+                        frame = grab_mjpeg_frame(buf)
+                        if frame is None:
+                            if len(buf) > 500_000:
+                                buf = buf[-100_000:]
+                            continue
+                        buf = buf[buf.find(b'\xff\xd9') + 2:]
 
-            # Run YOLO once, reuse results for both detection and stream overlay
-            yolo_result = detect_frame(frame, conf_threshold=mission.threshold)
-            annotated = yolo_result.get("annotated_jpeg")
-            if annotated:
-                _latest_annotated[mission.agent_id] = annotated
+                        mission.frames_analyzed += 1
 
-            # Run detection (face/qr use their own detectors; object/any reuse yolo_result)
-            detections = _detect_in_frame(
-                frame, mission.target_type, mission.target_name, mission.threshold,
-                yolo_result=yolo_result,
-            )
+                        # Run YOLO in thread pool to avoid blocking the event loop
+                        yolo_result = await asyncio.to_thread(
+                            detect_frame, frame, conf_threshold=mission.threshold
+                        )
+                        annotated = yolo_result.get("annotated_jpeg")
+                        if annotated:
+                            _latest_annotated[mission.agent_id] = annotated
+                        # Cache detection bbox data for frontend overlay
+                        _latest_detections[mission.agent_id] = {
+                            "detections": yolo_result.get("detections", []),
+                            "image_width": yolo_result.get("image_width", 640),
+                            "image_height": yolo_result.get("image_height", 480),
+                        }
+                        # Notify stream subscribers
+                        evt = _frame_events.get(mission.agent_id)
+                        if evt:
+                            evt.set()
 
-            # Accumulate detections
-            for d in detections:
-                mission.detections.append(d)
+                        # Run detection in thread pool
+                        detections = await asyncio.to_thread(
+                            _detect_in_frame,
+                            frame, mission.target_type, mission.target_name,
+                            mission.threshold, yolo_result,
+                        )
 
-            # Record first target match (for reporting)
-            if mission.match_result is None:
-                target_hit = next((d for d in detections if d.get("is_target")), None)
-                if target_hit:
-                    mission.match_result = target_hit
-                    logger.info(
-                        f"Mission {mission.mission_id}: first target match: "
-                        f"'{target_hit['label']}' (confidence={target_hit['confidence']})"
-                    )
+                        # Accumulate detections
+                        for d in detections:
+                            mission.detections.append(d)
 
-            # Push observations to Pi (throttled)
-            # report_all=true: push all detections; false: only push target hits
-            if mission.report_all:
-                push_detections = detections
-            else:
-                push_detections = [d for d in detections if d.get("is_target")]
+                        # Record first target match
+                        if mission.match_result is None:
+                            target_hit = next(
+                                (d for d in detections if d.get("is_target")), None
+                            )
+                            if target_hit:
+                                mission.match_result = target_hit
+                                logger.info(
+                                    f"Mission {mission.mission_id}: first target match: "
+                                    f"'{target_hit['label']}' "
+                                    f"(confidence={target_hit['confidence']})"
+                                )
 
-            if push_detections:
-                now = time.time()
-                if now - mission._last_push_time >= OBSERVATION_PUSH_INTERVAL:
-                    await _push_observation(mission, push_detections, status="searching")
-                    mission._last_push_time = now
+                        # Push observations to Pi (throttled)
+                        if mission.report_all:
+                            push_detections = detections
+                        else:
+                            push_detections = [
+                                d for d in detections if d.get("is_target")
+                            ]
 
-            # Log progress periodically
-            if mission.frames_analyzed % 10 == 0:
-                logger.info(
-                    f"Mission {mission.mission_id}: {mission.frames_analyzed} frames, "
-                    f"{mission.elapsed_s}s, {len(mission.detections)} detections, "
-                    f"{mission.observations_pushed} pushes"
-                )
+                        if push_detections:
+                            now = time.time()
+                            if now - mission._last_push_time >= OBSERVATION_PUSH_INTERVAL:
+                                await _push_observation(
+                                    mission, push_detections, status="searching"
+                                )
+                                mission._last_push_time = now
 
-            await asyncio.sleep(FRAME_INTERVAL)
+                        # Log progress periodically
+                        if mission.frames_analyzed % 10 == 0:
+                            logger.info(
+                                f"Mission {mission.mission_id}: "
+                                f"{mission.frames_analyzed} frames, "
+                                f"{mission.elapsed_s}s, "
+                                f"{len(mission.detections)} detections, "
+                                f"{mission.observations_pushed} pushes"
+                            )
+            except Exception as e:
+                logger.debug(f"Stream read error: {e}")
+                await asyncio.sleep(1)
 
         # Mission ended — determine reason
         if mission.is_completed_by_pi:
@@ -456,6 +500,11 @@ async def run_search_mission(mission: SearchMission) -> dict:
             mission.status = "cancelled"
             finish_reason = "cancelled"
             logger.info(f"Mission {mission.mission_id}: cancelled")
+        elif is_stationary and mission.report_all:
+            # Stationary report tasks: timeout is the normal end condition
+            mission.status = "completed"
+            finish_reason = "completed"
+            logger.info(f"Mission {mission.mission_id}: completed (stationary report finished)")
         else:
             # timeout
             finish_reason = "timeout"
@@ -514,6 +563,32 @@ def has_active_mission(agent_id: str) -> bool:
 def get_latest_annotated_frame(agent_id: str) -> Optional[bytes]:
     """Get the latest YOLO-annotated frame for an agent (produced by active mission)."""
     return _latest_annotated.get(agent_id)
+
+
+async def wait_for_new_frame(agent_id: str, timeout: float = 1.0) -> Optional[bytes]:
+    """Wait until a new annotated frame is available (event-driven, no polling)."""
+    if agent_id not in _frame_events:
+        _frame_events[agent_id] = asyncio.Event()
+    evt = _frame_events[agent_id]
+    evt.clear()
+    try:
+        await asyncio.wait_for(evt.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        pass
+    return _latest_annotated.get(agent_id)
+
+
+async def wait_for_new_detections(agent_id: str, timeout: float = 1.0) -> Optional[dict]:
+    """Wait until new detection results are available (event-driven)."""
+    if agent_id not in _frame_events:
+        _frame_events[agent_id] = asyncio.Event()
+    evt = _frame_events[agent_id]
+    evt.clear()
+    try:
+        await asyncio.wait_for(evt.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        pass
+    return _latest_detections.get(agent_id)
 
 
 def cancel_mission(mission_id: str) -> bool:

@@ -16,7 +16,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from .a2a_client import A2AClient
-from .detection_engine import SearchMission, run_search_mission, get_active_missions, has_active_mission, get_latest_annotated_frame, cancel_mission, complete_mission, cancel_all_missions
+from .detection_engine import SearchMission, run_search_mission, get_active_missions, has_active_mission, get_latest_annotated_frame, wait_for_new_frame, wait_for_new_detections, cancel_mission, complete_mission, cancel_all_missions
 from .discovery import AgentDiscovery
 from .face_registry import face_registry
 from .llm_config import create_vision_llm
@@ -305,6 +305,31 @@ async def yolo_stream(agent_id: str):
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
+@app.get("/api/detections/stream/{agent_id}")
+async def detection_overlay_stream(agent_id: str):
+    """SSE stream of detection bbox data from active missions (for canvas overlay).
+    Reuses already-computed YOLO results — no extra inference or MJPEG connection."""
+    from fastapi.responses import StreamingResponse
+    import asyncio
+    import json as _json
+
+    async def event_generator():
+        while True:
+            if not has_active_mission(agent_id):
+                # No mission — send empty detections so frontend clears overlay
+                yield f"data: {_json.dumps({'detections': []})}\n\n"
+                await asyncio.sleep(1)
+                continue
+
+            result = await wait_for_new_detections(agent_id, timeout=1.0)
+            if result:
+                yield f"data: {_json.dumps(result)}\n\n"
+            else:
+                yield f"data: {_json.dumps({'detections': []})}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
 @app.get("/api/stream/{agent_id}")
 async def annotated_stream(agent_id: str):
     """MJPEG stream — shows YOLO-annotated frames from detection engine when a
@@ -337,15 +362,11 @@ async def annotated_stream(agent_id: str):
                                 continue
                             buf = buf[buf.find(b'\xff\xd9') + 2:]
 
-                            # Use cached annotated frame from detection engine if available
-                            annotated = get_latest_annotated_frame(agent_id)
-                            jpeg = annotated if annotated else frame
-
                             yield (
                                 boundary
                                 + b"Content-Type: image/jpeg\r\n"
-                                + f"Content-Length: {len(jpeg)}\r\n\r\n".encode()
-                                + jpeg
+                                + f"Content-Length: {len(frame)}\r\n\r\n".encode()
+                                + frame
                                 + b"\r\n"
                             )
             except Exception:
@@ -578,6 +599,7 @@ _FAST_PATH_ACTIONS = {
     "detect colors": {"task_type": "agent", "target_type": "color", "search_pattern": "stationary"},
     "scan for qr codes": {"task_type": "agent", "target_type": "qr_code", "search_pattern": "stationary"},
     "detect any objects": {"task_type": "agent", "target_type": "any", "search_pattern": "stationary"},
+    "patrol": {"task_type": "agent", "target_type": "any", "search_pattern": "patrol"},
     # Note: conditional prompts (e.g. "detect faces, if found wave") go through the full
     # LLM pipeline, not fast path. Pi's LLM handles the conditional logic.
 }
@@ -912,7 +934,7 @@ async def start_mission(
     target_type: str = Query(default="face", description="What to detect: face, object, color, qr_code, any"),
     target_name: str = Query(default="", description="For face: specific person name (optional)"),
     task_goal: str = Query(default="", description="Full task goal for Pi's LLM (e.g. 'find John and wave')"),
-    search_pattern: str = Query(default="lawnmower", description="Search pattern"),
+    search_pattern: str = Query(default="patrol", description="'stationary' or 'patrol'"),
     agent_id: Optional[str] = Query(default=None),
 ):
     """Start a search mission: Pi patrols, Central watches stream and pushes observations."""
