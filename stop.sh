@@ -1,7 +1,7 @@
 #!/bin/bash
 # Stop PiCrawler Central Controller
 
-PID=$(pgrep -f "python -m Multi_Spider_Center.main")
+PID=$(pgrep -f "python -m Multi_Spider_Planner_Agent.main")
 
 if [ -z "$PID" ]; then
     echo "Central controller is not running."

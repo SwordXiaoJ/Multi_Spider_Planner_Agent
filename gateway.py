@@ -564,46 +564,6 @@ async def context_history(limit: int = Query(default=10, ge=1, le=50)):
     }
 
 
-# ---------------------------------------------------------------------------
-# Fast Path: keyword-based matching, skip LLM entirely
-# ---------------------------------------------------------------------------
-
-# Maps keyword phrases to steps metadata
-_FAST_PATH_ACTIONS = {
-    "forward": {"task_type": "direct_control", "action": "forward"},
-    "go ahead": {"task_type": "direct_control", "action": "forward"},
-    "move forward": {"task_type": "direct_control", "action": "forward"},
-    "backward": {"task_type": "direct_control", "action": "backward"},
-    "go back": {"task_type": "direct_control", "action": "backward"},
-    "move back": {"task_type": "direct_control", "action": "backward"},
-    "reverse": {"task_type": "direct_control", "action": "backward"},
-    "turn left": {"task_type": "direct_control", "action": "turn_left"},
-    "turn right": {"task_type": "direct_control", "action": "turn_right"},
-    "stand up": {"task_type": "direct_control", "action": "stand_up"},
-    "get up": {"task_type": "direct_control", "action": "stand_up"},
-    "sit down": {"task_type": "direct_control", "action": "sit_down"},
-    "crouch": {"task_type": "direct_control", "action": "sit_down"},
-    "stop": {"task_type": "direct_control", "action": "stop"},
-    "halt": {"task_type": "direct_control", "action": "stop"},
-    "push up": {"task_type": "direct_control", "action": "push_up"},
-    "pushup": {"task_type": "direct_control", "action": "push_up"},
-    "do push ups": {"task_type": "direct_control", "action": "push_up"},
-    "wave": {"task_type": "direct_control", "action": "wave"},
-    "say hi": {"task_type": "direct_control", "action": "wave"},
-    "look left": {"task_type": "direct_control", "action": "look_left"},
-    "look right": {"task_type": "direct_control", "action": "look_right"},
-    "look up": {"task_type": "direct_control", "action": "look_up"},
-    "look down": {"task_type": "direct_control", "action": "look_down"},
-    "dance": {"task_type": "direct_control", "action": "dance"},
-    "detect faces": {"task_type": "agent", "target_type": "face", "search_pattern": "stationary"},
-    "detect colors": {"task_type": "agent", "target_type": "color", "search_pattern": "stationary"},
-    "scan for qr codes": {"task_type": "agent", "target_type": "qr_code", "search_pattern": "stationary"},
-    "detect any objects": {"task_type": "agent", "target_type": "any", "search_pattern": "stationary"},
-    "patrol": {"task_type": "agent", "target_type": "any", "search_pattern": "patrol"},
-    # Note: conditional prompts (e.g. "detect faces, if found wave") go through the full
-    # LLM pipeline, not fast path. Pi's LLM handles the conditional logic.
-}
-
 # Context-aware phrases that reference previous tasks
 _CONTEXT_PHRASES = {
     "do that again": "repeat",
@@ -635,59 +595,6 @@ def _resolve_context_prompt(prompt: str) -> tuple[Optional[str], Optional[dict]]
     return None, None
 
 
-def _try_fast_path(prompt: str) -> Optional[dict]:
-    """Try to match prompt to a known simple command. Returns metadata or None."""
-    p = prompt.strip().lower().rstrip(".")
-    match = _FAST_PATH_ACTIONS.get(p)
-    if not match:
-        return None
-
-    step = {
-        "task_type": match["task_type"],
-        "target_type": match.get("target_type", "none"),
-        "search_pattern": match.get("search_pattern", "none"),
-        "action": match.get("action", "none"),
-        "description": prompt,
-    }
-    return {"steps": [step], "total_steps": 1}
-
-
-async def _execute_fast_path(task_id: str, prompt: str, metadata: dict) -> SearchResponse:
-    """Execute a fast-path command: discover first online agent, send directly, no LLM."""
-    start_time = datetime.utcnow().timestamp()
-
-    discovery = AgentDiscovery()
-    online = await discovery.get_online_agents()
-    if not online:
-        return SearchResponse(task_id=task_id, status="failed", error="No agents online")
-
-    agent = online[0]
-    client = A2AClient()
-    result = await client.send_task(agent["host"], agent["port"], prompt, metadata)
-    result["agent_id"] = agent["id"]
-
-    latency = int((datetime.utcnow().timestamp() - start_time) * 1000)
-    step = metadata["steps"][0]
-    action_desc = step.get("action") or step.get("target_type") or step.get("task_type")
-
-    logger.info(f"[{task_id}] Fast path: {action_desc} -> {agent['id']} ({latency}ms)")
-
-    return SearchResponse(
-        task_id=task_id,
-        status="completed" if result.get("status") == "success" else "failed",
-        agents_used=[agent["id"]],
-        results=[AgentResult(
-            agent_id=agent["id"],
-            status=result.get("status", "unknown"),
-            response=result.get("response"),
-            error=result.get("error"),
-            structured=result.get("structured"),
-        )],
-        summary=f"Fast path: {action_desc} executed on {agent['id']} [{latency}ms]",
-        error=result.get("error"),
-    )
-
-
 @app.post("/api/search", response_model=SearchResponse)
 async def search(request: SearchRequest):
     """Submit a search/patrol task to the PiCrawler agents."""
@@ -710,14 +617,6 @@ async def search(request: SearchRequest):
     if resolved_prompt:
         request.prompt = resolved_prompt
         logger.info(f"[{task_id}] Context resolved to: {request.prompt}")
-
-    # --- Fast path: exact keyword match, skip all LLM calls ---
-    fast_meta = _try_fast_path(request.prompt)
-    if fast_meta:
-        logger.info(f"[{task_id}] Fast path matched: {fast_meta['steps'][0]}")
-        resp = await _execute_fast_path(task_id, request.prompt, fast_meta)
-        _save_to_history(request.prompt, resp)
-        return resp
 
     # --- Full LangGraph pipeline for complex/ambiguous prompts ---
     try:

@@ -15,4 +15,4 @@ source "$SCRIPT_DIR/venv/bin/activate"
 echo "Starting PiCrawler Central Controller..."
 echo "Press Ctrl+C to stop"
 echo "---"
-DISCOVERY_MODE=ads ADS_SERVER_ADDRESS=localhost:8888 python -m Multi_Spider_Center.main 2>&1
+DISCOVERY_MODE=ads ADS_SERVER_ADDRESS=localhost:8888 python -m Multi_Spider_Planner_Agent.main 2>&1

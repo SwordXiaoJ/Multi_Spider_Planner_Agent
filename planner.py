@@ -29,18 +29,46 @@ logger = logging.getLogger(__name__)
 
 MAX_REPLANS = 3
 
+# ---------------------------------------------------------------------------
+# Discovery cache: avoid re-fetching agents, cards, and capabilities every request
+# ---------------------------------------------------------------------------
+_discovery_cache: list[dict] = []
+_discovery_cache_time: float = 0
+_DISCOVERY_CACHE_TTL = 30  # seconds
+
+
+async def _cached_discover() -> list[dict]:
+    """Return online agents with cards and capabilities, cached for 30s."""
+    global _discovery_cache, _discovery_cache_time
+    import time
+
+    now = time.time()
+    if _discovery_cache and (now - _discovery_cache_time) < _DISCOVERY_CACHE_TTL:
+        return _discovery_cache
+
+    discovery = AgentDiscovery()
+    online = await discovery.get_online_agents()
+    for agent in (online or []):
+        card, caps = await asyncio.gather(
+            discovery.get_agent_card(agent["host"], agent["port"]),
+            discovery.get_capabilities(agent["host"], agent["port"]),
+        )
+        if card:
+            agent["card"] = card
+        if caps:
+            agent["capabilities"] = caps
+
+    if online:
+        _discovery_cache = online
+        _discovery_cache_time = now
+        logger.info(f"Discovery cache refreshed: {len(online)} agent(s)")
+
+    return online or []
+
 
 # ---------------------------------------------------------------------------
 # Structured Outputs (following AgenticNetwork's pattern)
 # ---------------------------------------------------------------------------
-
-class IntentGuard(BaseModel):
-    """Check if user prompt is related to PiCrawler patrol/search tasks."""
-    is_valid_task: bool = Field(
-        description="True if the prompt is related to robot patrol, search, detection, or surveillance"
-    )
-    reason: str = Field(description="Brief explanation of the decision")
-
 
 class AgentSelection(BaseModel):
     """LLM-based agent selection using agent descriptions."""
@@ -65,22 +93,15 @@ class Step(BaseModel):
 
 
 class TaskIntent(BaseModel):
-    """Parsed user intent: an ordered list of concrete task steps.
+    """Parsed user intent with integrated guard check.
     Conditional logic (if found wave, otherwise sit) is NOT parsed here —
     it's passed as natural language in task_goal for Pi's LLM to interpret."""
-    steps: List[Step] = Field(description="Ordered task steps (direct_control or agent)")
+    is_valid_task: bool = Field(description="False if prompt is completely unrelated to robot control (e.g. 'write a poem')")
+    rejection_reason: str = Field(default="", description="If is_valid_task=false, brief reason why")
+    steps: List[Step] = Field(description="Task step (exactly one). Empty if is_valid_task=false")
     urgency: str = Field(description="low / medium / high")
     multi_agent: bool = Field(description="Whether the task benefits from multiple robots")
 
-
-class ShouldContinue(BaseModel):
-    """Reflection decision: should we replan or accept results."""
-    should_continue: bool = Field(description="Whether to replan (true) or accept results (false)")
-    reason: str = Field(description="Reason for the decision")
-    quality_issue: bool = Field(
-        default=False,
-        description="True if results quality is poor and retrying may not help"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -121,40 +142,19 @@ class PlannerState(TypedDict, total=False):
 # Node: Guard + Parse + Discover (all three run in parallel)
 # ---------------------------------------------------------------------------
 
-_GUARD_PROMPT = """You are an intent guard for a PiCrawler robot patrol system.
-
-Your job is to determine whether the user's prompt is related to robot tasks.
-
-ACCEPT (is_valid_task=true):
-- "Search for people in the building"
-- "Patrol the area and look for faces"
-- "Detect red objects"
-- "Scan for QR codes"
-- "Stand up and look around"
-- "Go to zone A"
-- "Move forward" / "Turn left" / "Go backward" / "Turn right"
-- "Stand up" / "Sit down" / "Stop"
-- "Do push ups" / "Wave" / "Say hi" / "Dance"
-- "Look left" / "Look right" / "Look up" / "Look down"
-- Any prompt asking robots to patrol, search, detect, move, or observe
-- Any direct movement, posture, or gesture control commands
-
-REJECT (is_valid_task=false):
-- "Write me a poem"
-- "What is the weather today?"
-- "Help me with homework"
-- "Tell me a joke"
-- Any prompt completely unrelated to robot control or surveillance"""
 
 _PARSE_PROMPT = (
     "You are a task planner for a multi-robot spider (PiCrawler) system.\n\n"
-    "Parse the user's request into task steps. There are TWO modes:\n\n"
+    "FIRST: check if the request is related to robot control. If NOT (e.g. 'write a poem',\n"
+    "'what is the weather'), set is_valid_task=false with a rejection_reason and empty steps.\n\n"
+    "If valid, classify into ONE step. There are TWO modes:\n\n"
     "═══════════════════════════════════════════════\n"
     "MODE 1: EXECUTE MODE (task_type = direct_control)\n"
     "═══════════════════════════════════════════════\n"
     "Pure movement / posture / gesture commands. No detection involved.\n"
-    "  action: forward, backward, turn_left, turn_right, stand_up, sit_down, stop, "
-    "push_up, wave, look_left, look_right, look_up, look_down, dance\n"
+    "Output EXACTLY ONE step. The robot's own LLM will decompose\n"
+    "composite commands (e.g. 'wave then dance') into individual actions.\n"
+    "  action: 'none' (robot's LLM decides the actions)\n"
     "  target_type: none, search_pattern: stationary\n\n"
     "═══════════════════════════════════════════════\n"
     "MODE 2: AGENT MODE (task_type = agent)\n"
@@ -173,31 +173,24 @@ _PARSE_PROMPT = (
     "CRITICAL RULES\n"
     "═══════════════════════════════════════════════\n\n"
     "1. NEVER mix direct_control with agent.\n"
-    "   If the request involves detection, output ONLY the agent step.\n"
-    "   Any surrounding actions (stand_up, wave, sit_down) are the robot AI's job.\n\n"
+    "   If the request involves detection, output ONLY the agent step.\n\n"
     "2. Conditional logic (if/then/else) is NOT parsed.\n"
     "   The full user prompt is forwarded to the robot AI as 'task_goal'.\n\n"
-    "3. Multiple direct_control steps are fine: 'wave then dance' → 2 steps.\n\n"
+    "3. ALWAYS output exactly ONE step. Never decompose into multiple steps.\n\n"
     "4. report_all (Agent Mode only):\n"
-    "   true — task is observe/report, no specific action to perform (e.g. 'report what you see')\n"
-    "   false — task has conditional actions (e.g. 'if found wave, otherwise sit')\n\n"
+    "   true — observe/report only, false — has conditional actions.\n\n"
     "5. 'person' / 'people' → target_type: 'object' (YOLO), NOT 'face'.\n"
     "   'face' / 'faces' → target_type: 'face' (face recognition).\n\n"
     "═══════════════════════════════════════════════\n"
     "EXAMPLES\n"
     "═══════════════════════════════════════════════\n\n"
-    "  Execute Mode:\n"
-    "  'Do push ups' → [{task_type: 'direct_control', action: 'push_up'}]\n"
-    "  'Wave' → [{task_type: 'direct_control', action: 'wave'}]\n"
-    "  'Wave then dance' → [{..action: 'wave'}, {..action: 'dance'}]\n"
-    "  'Stand up' → [{task_type: 'direct_control', action: 'stand_up'}]\n\n"
-    "  Agent Mode (always exactly 1 step):\n"
-    "  'Detect person, if found wave' → [{task_type: 'agent', target_type: 'object', search_pattern: 'stationary', report_all: false}]\n"
-    "  'Detect faces, if found wave' → [{task_type: 'agent', target_type: 'face', search_pattern: 'stationary', report_all: false}]\n"
-    "  'Detect any objects, report what you see' → [{task_type: 'agent', target_type: 'any', search_pattern: 'stationary', report_all: true}]\n"
-    "  'Search for faces' → [{task_type: 'agent', target_type: 'face', search_pattern: 'patrol', report_all: false}]\n"
-    "  'Patrol the area and report all detections' → [{task_type: 'agent', target_type: 'any', search_pattern: 'patrol', report_all: true}]\n"
-    "  'Find John' → [{task_type: 'agent', target_type: 'face', target_name: 'John', search_pattern: 'patrol', report_all: false}]"
+    "  Rejected: 'Write me a poem' → is_valid_task=false, steps=[]\n\n"
+    "  Execute Mode (always 1 step):\n"
+    "  'Wave then dance' → is_valid_task=true, steps=[{task_type: 'direct_control', action: 'none'}]\n\n"
+    "  Agent Mode (always 1 step):\n"
+    "  'Detect person, if found wave' → is_valid_task=true, steps=[{task_type: 'agent', target_type: 'object', search_pattern: 'stationary', report_all: false}]\n"
+    "  'Patrol and report all detections' → is_valid_task=true, steps=[{task_type: 'agent', target_type: 'any', search_pattern: 'patrol', report_all: true}]\n"
+    "  'Find John' → is_valid_task=true, steps=[{task_type: 'agent', target_type: 'face', target_name: 'John', search_pattern: 'patrol', report_all: false}]"
 )
 
 
@@ -234,19 +227,23 @@ def _build_parse_prompt(online_agents: list[dict]) -> str:
 
     return (
         "You are a task planner for a multi-robot spider (PiCrawler) system.\n\n"
-        "Parse the user's request into task steps. There are TWO modes:\n\n"
+        "FIRST: check if the request is related to robot control. If NOT (e.g. 'write a poem',\n"
+        "'what is the weather'), set is_valid_task=false with a rejection_reason and empty steps.\n\n"
+        "If valid, classify into ONE step. There are TWO modes:\n\n"
         "═══════════════════════════════════════════════\n"
         "MODE 1: EXECUTE MODE (task_type = direct_control)\n"
         "═══════════════════════════════════════════════\n"
         "Pure movement / posture / gesture commands. No detection involved.\n"
-        f"  action: {actions_str}\n"
+        "Output EXACTLY ONE step. The robot's own LLM will decompose\n"
+        "composite commands (e.g. 'wave then dance') into individual actions.\n"
+        f"  Supported actions on robot: {actions_str}\n"
+        "  action: 'none' (robot's LLM decides the actions)\n"
         "  target_type: none, search_pattern: stationary\n\n"
         "═══════════════════════════════════════════════\n"
         "MODE 2: AGENT MODE (task_type = agent)\n"
         "═══════════════════════════════════════════════\n"
         "Central watches the camera and pushes observations to the robot.\n"
-        "The robot's own AI decides ALL actions (stand_up, wave, sit_down, etc.)\n"
-        "based on the full user prompt. You output ONLY ONE step.\n\n"
+        "The robot's own AI decides ALL actions based on the full user prompt.\n\n"
         "  target_type:\n"
         "    face — face recognition (use ONLY for 'detect faces' or 'find [name]')\n"
         "    object — YOLO object detection (use for 'detect person/people/cat/car/...')\n"
@@ -262,92 +259,48 @@ def _build_parse_prompt(online_agents: list[dict]) -> str:
         "CRITICAL RULES\n"
         "═══════════════════════════════════════════════\n\n"
         "1. NEVER mix direct_control with agent.\n"
-        "   If the request involves detection, output ONLY the agent step.\n"
-        "   Any surrounding actions (stand_up, wave, sit_down) are the robot AI's job.\n\n"
+        "   If the request involves detection, output ONLY the agent step.\n\n"
         "2. Conditional logic (if/then/else) is NOT parsed.\n"
         "   The full user prompt is forwarded to the robot AI as 'task_goal'.\n\n"
-        "3. Multiple direct_control steps are fine: 'wave then dance' → 2 steps.\n\n"
+        "3. ALWAYS output exactly ONE step. Never decompose into multiple steps.\n\n"
         "4. report_all (Agent Mode only):\n"
-        "   true — task is observe/report, no specific action to perform (e.g. 'report what you see')\n"
-        "   false — task has conditional actions (e.g. 'if found wave, otherwise sit')\n\n"
+        "   true — observe/report only, false — has conditional actions.\n\n"
         "5. 'person' / 'people' → target_type: 'object' (YOLO), NOT 'face'.\n"
         "   'face' / 'faces' → target_type: 'face' (face recognition).\n\n"
         "═══════════════════════════════════════════════\n"
         "EXAMPLES\n"
         "═══════════════════════════════════════════════\n\n"
-        "  Execute Mode:\n"
-        "  'Do push ups' → [{task_type: 'direct_control', action: 'push_up'}]\n"
-        "  'Wave' → [{task_type: 'direct_control', action: 'wave'}]\n"
-        "  'Wave then dance' → [{..action: 'wave'}, {..action: 'dance'}]\n"
-        "  'Stand up' → [{task_type: 'direct_control', action: 'stand_up'}]\n\n"
-        "  Agent Mode (always exactly 1 step):\n"
-        "  'Detect person, if found wave' → [{task_type: 'agent', target_type: 'object', search_pattern: 'stationary', report_all: false}]\n"
-        "  'Detect faces, if found wave' → [{task_type: 'agent', target_type: 'face', search_pattern: 'stationary', report_all: false}]\n"
-        "  'Detect any objects, report what you see' → [{task_type: 'agent', target_type: 'any', search_pattern: 'stationary', report_all: true}]\n"
-        "  'Search for faces' → [{task_type: 'agent', target_type: 'face', search_pattern: 'patrol', report_all: false}]\n"
-        "  'Patrol the area and report all detections' → [{task_type: 'agent', target_type: 'any', search_pattern: 'patrol', report_all: true}]\n"
-        "  'Find John' → [{task_type: 'agent', target_type: 'face', target_name: 'John', search_pattern: 'patrol', report_all: false}]"
+        "  Rejected: 'Write me a poem' → is_valid_task=false, steps=[]\n\n"
+        "  Execute Mode (always 1 step):\n"
+        "  'Wave then dance' → is_valid_task=true, steps=[{task_type: 'direct_control', action: 'none'}]\n\n"
+        "  Agent Mode (always 1 step):\n"
+        "  'Detect person, if found wave' → is_valid_task=true, steps=[{task_type: 'agent', target_type: 'object', search_pattern: 'stationary', report_all: false}]\n"
+        "  'Patrol and report all detections' → is_valid_task=true, steps=[{task_type: 'agent', target_type: 'any', search_pattern: 'patrol', report_all: true}]\n"
+        "  'Find John' → is_valid_task=true, steps=[{task_type: 'agent', target_type: 'face', target_name: 'John', search_pattern: 'patrol', report_all: false}]"
     )
 
 
-async def guard_parse_discover(state: PlannerState) -> dict:
-    """Combined node: runs intent guard, parse intent, and agent discovery
-    all in parallel. Each LLM has its own focused prompt for reliability."""
+async def parse_and_discover(state: PlannerState) -> dict:
+    """Combined node: runs parse (with integrated guard) and agent discovery.
+    Single LLM call handles both intent classification and guard.
+    Discovery results are cached for 30s."""
+    messages_log = state.get("messages", [])
+
     if state.get("iteration", 1) > 1:
         # On replan iterations, only re-discover (intent already parsed)
-        messages_log = state.get("messages", [])
-        discovery = AgentDiscovery()
-        online = await discovery.get_online_agents()
+        online = await _cached_discover()
         if not online:
             messages_log.append(AIMessage(content="Discovery: no agents online"))
             return {"online_agents": [], "error": "No agents are online", "messages": messages_log}
-        for agent in online:
-            card, caps = await asyncio.gather(
-                discovery.get_agent_card(agent["host"], agent["port"]),
-                discovery.get_capabilities(agent["host"], agent["port"]),
-            )
-            if card:
-                agent["card"] = card
-            if caps:
-                agent["capabilities"] = caps
         messages_log.append(AIMessage(content=f"Discovery: {len(online)} agents online"))
         return {"online_agents": online, "messages": messages_log}
 
     prompt = state["prompt"]
-    messages_log = state.get("messages", [])
 
-    async def _llm_guard():
-        try:
-            guard_llm = create_llm().with_structured_output(IntentGuard, strict=True)
-            return await guard_llm.ainvoke([
-                SystemMessage(content=_GUARD_PROMPT),
-                HumanMessage(content=f"User prompt: {prompt}"),
-            ])
-        except Exception as e:
-            logger.warning(f"Intent guard LLM failed, allowing: {e}")
-            return None
+    # Cached discovery — avoids redundant health checks / card fetches
+    online_agents = await _cached_discover()
 
-    async def _discover():
-        discovery = AgentDiscovery()
-        online = await discovery.get_online_agents()
-        for agent in (online or []):
-            card, caps = await asyncio.gather(
-                discovery.get_agent_card(agent["host"], agent["port"]),
-                discovery.get_capabilities(agent["host"], agent["port"]),
-            )
-            if card:
-                agent["card"] = card
-            if caps:
-                agent["capabilities"] = caps
-        return online or []
-
-    # Guard and discover run concurrently; parse waits for discover
-    # so it can use actual capabilities in the prompt
-    guard_result, online_agents = await asyncio.gather(
-        _llm_guard(), _discover()
-    )
-
-    # Build parse prompt with capabilities from discovered agents
+    # Single LLM call: guard + parse combined
     parse_prompt = _build_parse_prompt(online_agents)
 
     try:
@@ -360,29 +313,27 @@ async def guard_parse_discover(state: PlannerState) -> dict:
         logger.warning(f"LLM parse failed: {e}, using fallback")
         parse_result = None
 
-    # 1. Check guard result — if rejected, discard parse result
-    if guard_result and not guard_result.is_valid_task:
-        logger.info(f"Intent guard rejected: {guard_result.reason}")
-        messages_log.append(AIMessage(content=f"Intent guard: rejected - {guard_result.reason}"))
-        return {
-            "error": f"NOT_VALID_TASK: {guard_result.reason}",
-            "messages": messages_log,
-        }
-    if guard_result:
-        messages_log.append(AIMessage(content=f"Intent guard: passed - {guard_result.reason}"))
-
-    # 2. Process parse result
+    # 1. Process parse result (includes guard check)
     if parse_result is None:
         intent = _fallback_intent(prompt)
         step_descs = [f"{s['task_type']}:{s.get('action','') or s.get('target_type','')}" for s in intent['steps']]
         messages_log.append(AIMessage(content=f"Parse (fallback): {len(intent['steps'])} steps [{', '.join(step_descs)}]"))
     else:
+        # Guard check integrated into parse result
+        if not parse_result.is_valid_task:
+            reason = parse_result.rejection_reason or "Not a robot task"
+            logger.info(f"Parse rejected: {reason}")
+            messages_log.append(AIMessage(content=f"Rejected: {reason}"))
+            return {
+                "error": f"NOT_VALID_TASK: {reason}",
+                "messages": messages_log,
+            }
         intent = parse_result.model_dump()
         step_descs = [f"{s['task_type']}:{s.get('action','') or s.get('target_type','')}" for s in intent['steps']]
-        messages_log.append(AIMessage(content=f"Parse: {len(intent['steps'])} steps [{', '.join(step_descs)}], multi={intent['multi_agent']}"))
+        messages_log.append(AIMessage(content=f"Parse: {', '.join(step_descs)}, multi={intent['multi_agent']}"))
         logger.info(f"Parsed intent: {intent}")
 
-    # 3. Process discovery
+    # 2. Process discovery
     if not online_agents:
         messages_log.append(AIMessage(content="Discovery: no agents online"))
         return {"intent": intent, "online_agents": [], "error": "No agents are online", "messages": messages_log}
@@ -396,87 +347,75 @@ async def guard_parse_discover(state: PlannerState) -> dict:
 
 
 def _fallback_intent(prompt: str) -> dict:
-    """Fallback keyword-based intent classification, supports composite tasks."""
+    """Fallback keyword-based intent classification.
+    Always outputs exactly ONE step — Pi's LLM handles action decomposition."""
     p = prompt.lower()
-    steps = []
 
-    action_map = {
-        "forward": ["forward", "go ahead", "move forward", "advance"],
-        "backward": ["backward", "go back", "move back", "reverse", "retreat"],
-        "turn_left": ["turn left", "left turn", "rotate left"],
-        "turn_right": ["turn right", "right turn", "rotate right"],
-        "stand_up": ["stand up", "get up", "rise"],
-        "sit_down": ["sit down", "crouch", "lower"],
-        "stop": ["stop", "halt", "freeze"],
-        "push_up": ["push up", "pushup", "push-up"],
-        "wave": ["wave", "say hi", "say hello", "greet"],
-        "look_left": ["look left"],
-        "look_right": ["look right"],
-        "look_up": ["look up"],
-        "look_down": ["look down"],
-        "dance": ["dance", "dancing"],
-    }
+    _DIRECT_KEYWORDS = [
+        "forward", "go ahead", "move forward", "advance",
+        "backward", "go back", "move back", "reverse", "retreat",
+        "turn left", "turn right", "rotate",
+        "stand up", "get up", "rise",
+        "sit down", "crouch", "lower",
+        "stop", "halt", "freeze",
+        "push up", "pushup", "push-up",
+        "wave", "say hi", "say hello", "greet",
+        "look left", "look right", "look up", "look down",
+        "dance", "dancing",
+    ]
 
-    # Split by commas and "then" to find multiple actions
-    parts = [s.strip() for s in p.replace(" then ", ",").split(",") if s.strip()]
+    # Check if it's a direct control command
+    is_direct = any(kw in p for kw in _DIRECT_KEYWORDS)
 
-    for part in parts:
-        matched = False
+    # Check if it involves detection (agent mode)
+    is_detection = any(kw in p for kw in [
+        "detect", "search", "find", "patrol", "scan", "look for",
+    ])
 
-        # Check direct control actions
-        for action, keywords in action_map.items():
-            if any(kw in part for kw in keywords):
-                steps.append({
-                    "task_type": "direct_control",
-                    "target_type": "none",
-                    "search_pattern": "none",
-                    "action": action,
-                    "description": part,
-                })
-                matched = True
-                break
+    if is_direct and not is_detection:
+        # Direct control — single step, Pi's LLM decomposes
+        return {
+            "steps": [{
+                "task_type": "direct_control",
+                "target_type": "none",
+                "search_pattern": "none",
+                "action": "none",
+                "description": prompt,
+            }],
+            "urgency": "medium",
+            "multi_agent": False,
+        }
 
-        if matched:
-            continue
+    # Agent mode — determine target and search pattern
+    if any(kw in p for kw in ["face", "faces"]):
+        target = "face"
+    elif any(kw in p for kw in ["person", "people", "human"]):
+        target = "object"
+    elif any(kw in p for kw in ["red", "blue", "green", "color", "colour"]):
+        target = "color"
+    elif any(kw in p for kw in ["qr", "barcode", "code"]):
+        target = "qr_code"
+    else:
+        target = "any"
 
-        # Agent mode — determine target and search pattern
-        if any(kw in part for kw in ["face", "person", "people", "human"]):
-            target = "face"
-        elif any(kw in part for kw in ["red", "blue", "green", "color", "colour"]):
-            target = "color"
-        elif any(kw in part for kw in ["qr", "barcode", "code"]):
-            target = "qr_code"
-        else:
-            target = "object"
+    if any(kw in p for kw in ["detect", "look", "observe"]):
+        pattern = "stationary"
+    else:
+        pattern = "patrol"
 
-        if any(kw in part for kw in ["detect", "look", "observe"]):
-            pattern = "stationary"
-        else:
-            pattern = "patrol"
+    is_report = any(kw in p for kw in ["report", "observe", "what do you see", "look around"])
 
-        is_report = any(kw in part for kw in ["report", "observe", "what do you see", "look around"])
-        steps.append({
+    return {
+        "steps": [{
             "task_type": "agent",
             "target_type": target,
             "search_pattern": pattern,
             "action": "none",
-            "description": part,
-            "report_all": is_report,
-        })
-
-    if not steps:
-        steps.append({
-            "task_type": "agent",
-            "target_type": "object",
-            "search_pattern": "patrol",
-            "action": "none",
             "description": prompt,
-        })
-
-    return {
-        "steps": steps,
+            "report_all": is_report,
+        }],
         "urgency": "medium",
-        "multi_agent": len(steps) == 1,
+        "multi_agent": True,
     }
 
 
@@ -648,12 +587,14 @@ async def execute_task(state: PlannerState) -> dict:
     if "agent" in step_types:
         return await _execute_agent(selected[0], steps, prompt, messages_log)
 
-    # Execute Mode: pure direct_control → send to Pi directly, no LLM
+    # Execute Mode: forward raw prompt to Pi — Pi's LLM decomposes actions
     client = A2AClient()
-    metadata = {"steps": steps, "total_steps": len(steps)}
+    metadata = {
+        "task_type": "direct_control",
+        "prompt": prompt,
+    }
 
-    step_descs = [s.get("description", s.get("task_type", "?")) for s in steps]
-    messages_log.append(AIMessage(content=f"Execute: sending {len(steps)} steps [{', '.join(step_descs)}]"))
+    messages_log.append(AIMessage(content=f"Execute: forwarding to Pi for local decomposition: '{prompt}'"))
 
     strategy = state.get("strategy", "parallel")
 
@@ -736,94 +677,27 @@ async def _execute_agent(agent: dict, steps: list[dict], task_goal: str, message
 # ---------------------------------------------------------------------------
 
 async def reflection(state: PlannerState) -> dict:
-    """
-    Reflection node: evaluate results and decide whether to replan.
-    Following AgenticNetwork's Auction Supervisor pattern.
-    """
+    """Rule-based reflection: check if any agent succeeded, decide replan.
+    No LLM call — just simple success/fail check."""
     results = state.get("agent_results", [])
     iteration = state.get("iteration", 1)
     messages_log = state.get("messages", [])
 
     if not results or all(r.get("status") == "error" for r in results):
-        messages_log.append(AIMessage(content="Reflection: no valid results, recommend replan"))
+        messages_log.append(AIMessage(content="Reflection: all agents failed, replan"))
         return {
             "verification_status": "FAIL",
             "verification_recommendation": "replan",
             "messages": messages_log,
         }
 
-    # Build result summary for LLM
-    success_results = [r for r in results if r.get("status") == "success"]
-    result_lines = []
-    for r in success_results:
-        result_lines.append(f"- {r.get('agent_id', '?')}: {r.get('response', '')[:200]}")
-    results_summary = "\n".join(result_lines)
-
-    try:
-        reflection_llm = create_llm().with_structured_output(ShouldContinue, strict=True)
-
-        # Check if task contains direct_control steps
-        intent = state.get("intent", {})
-        has_direct_control = any(
-            s.get("task_type") == "direct_control" for s in intent.get("steps", [])
-        )
-
-        sys_msg = SystemMessage(content=f"""You are a reflection judge for a PiCrawler robot patrol system.
-
-Evaluate the patrol/search results and decide whether to STOP or CONTINUE.
-
-{"IMPORTANT: This task contains direct control actions (movement/posture commands). If the agent reports 'completed' or 'success', STOP immediately. Do NOT replan direct control tasks — repeating them would cause the robot to perform the same physical actions again." if has_direct_control else ""}
-
-Decision rules:
-- STOP (should_continue=false): Results look reasonable - mission completed, status is 'completed', or direct control actions executed
-- CONTINUE (should_continue=true): Results have actual errors (connection failed, timeout, agent crashed) and retrying may help
-- Do NOT replan just because 0 detections were found — that may be a genuine negative (nothing to detect)
-
-Quality issues (quality_issue=true):
-- If all agents report 0 detections but were asked to find something specific, this is a genuine negative. Set should_continue=false, quality_issue=true.
-- If results seem garbled or incomplete, set should_continue=true to retry.""")
-
-        user_msg = HumanMessage(content=f"""Task: {state['prompt']}
-Iteration: {iteration}/{MAX_REPLANS}
-
-Results:
-{results_summary}""")
-
-        response = await reflection_llm.ainvoke([sys_msg, user_msg])
-
-        if response.quality_issue:
-            status = "PASS"
-            recommendation = "success"
-            messages_log.append(AIMessage(content=f"Reflection: quality issue noted but accepting - {response.reason}"))
-        elif response.should_continue and iteration < MAX_REPLANS:
-            status = "FAIL"
-            recommendation = "replan"
-            messages_log.append(AIMessage(content=f"Reflection: replan - {response.reason}"))
-        else:
-            status = "PASS"
-            recommendation = "success"
-            messages_log.append(AIMessage(content=f"Reflection: accept - {response.reason}"))
-
-        logger.info(f"Reflection: continue={response.should_continue}, quality_issue={response.quality_issue}, reason={response.reason}")
-
-    except Exception as e:
-        logger.warning(f"LLM reflection failed: {e}, using fallback")
-        status, recommendation = _fallback_reflection(results)
-        messages_log.append(AIMessage(content=f"Reflection (fallback): {status}"))
-
+    # Any success → done
+    messages_log.append(AIMessage(content="Reflection: success"))
     return {
-        "verification_status": status,
-        "verification_recommendation": recommendation,
+        "verification_status": "PASS",
+        "verification_recommendation": "success",
         "messages": messages_log,
     }
-
-
-def _fallback_reflection(results: list[dict]) -> tuple[str, str]:
-    """Fallback rule-based reflection when LLM fails."""
-    success = [r for r in results if r.get("status") == "success"]
-    if success:
-        return "PASS", "success"
-    return "FAIL", "replan"
 
 
 # ---------------------------------------------------------------------------
@@ -875,38 +749,12 @@ async def summarize(state: PlannerState) -> dict:
         agents_text.append(f"Agent {r.get('agent_id', 'unknown')}:\n{r.get('response', '')}")
     combined = "\n\n---\n\n".join(agents_text)
 
-    # Check if this is an agent task → skip LLM summary (Pi decided actions)
+    # Lightweight text summary — no LLM call (Pi handles decision-making)
     steps = intent.get("steps", [])
-    step_types = {s.get("task_type") for s in steps}
-    is_detection_task = bool("agent" in step_types)
-
-    if is_detection_task:
-        # Lightweight summary — no LLM call (Pi handled decision-making)
-        summary = (
-            f"Mission completed: {len(success_results)} agent(s), "
-            f"{len(error_results)} failed.\n\n{combined}"
-        )
-        logger.info("Summarize: lightweight mode (detection task, Pi decided)")
-    else:
-        try:
-            llm = create_llm()
-            messages = [
-                SystemMessage(content=(
-                    "You are summarizing patrol results from multiple PiCrawler robots. "
-                    "Merge the detection results, deduplicate findings, and produce a concise "
-                    "mission report. Include: total agents used, total detections, key findings, "
-                    "and area coverage."
-                )),
-                HumanMessage(content=f"Results from {len(success_results)} agent(s):\n\n{combined}"),
-            ]
-            response = await llm.ainvoke(messages)
-            summary = response.content
-        except Exception as e:
-            logger.warning(f"LLM summary failed: {e}, using raw results")
-            summary = (
-                f"{len(success_results)} agent(s) completed, "
-                f"{len(error_results)} failed.\n\n{combined}"
-            )
+    summary = (
+        f"Completed: {len(success_results)} agent(s), "
+        f"{len(error_results)} failed.\n\n{combined}"
+    )
 
     # Append spatial coverage info if available
     spatial = state.get("spatial_memory", {})
@@ -987,15 +835,12 @@ def after_intent_guard(state: PlannerState) -> Literal["continue", "rejected"]:
     return "continue"
 
 
-def after_execute(state: PlannerState) -> Literal["reflect", "skip_reflect"]:
-    """After execution, skip reflection for agent mode
-    (Central already did detection + Pi decided actions, no need to verify)."""
-    intent = state.get("intent", {})
-    steps = intent.get("steps", [])
-    step_types = {s.get("task_type") for s in steps}
-    if "agent" in step_types:
-        logger.info("Skipping reflection (agent mode)")
-        return "skip_reflect"
+def after_execute(state: PlannerState) -> Literal["summarize", "reflect"]:
+    """After execution, go to reflection only if all agents failed (for replan).
+    Otherwise go straight to summarize."""
+    results = state.get("agent_results", [])
+    if results and any(r.get("status") == "success" for r in results):
+        return "summarize"
     return "reflect"
 
 
@@ -1021,25 +866,21 @@ def after_check_status(state: PlannerState) -> Literal["success", "replan", "max
 
 def build_planner_graph():
     """
-    Optimized LangGraph workflow:
+    Streamlined LangGraph workflow (1 LLM call):
 
-    START -> guard_parse_discover -> [rejected: handle_error -> END]
-                                  -> [continue: route -> execute -> [search/detect: summarize -> END]
-                                                                  -> [direct_control: reflection -> check_status]
-                                                                       [success: summarize -> END]
-                                                                       [replan: guard_parse_discover -> ...]
-                                                                       [max_replans: summarize -> END]
-                                                                       [error: handle_error -> END]
+    START -> parse_and_discover -> [rejected: handle_error -> END]
+                                -> [continue: route -> execute -> [success: summarize -> END]
+                                                                -> [all failed: reflection -> check_status]
+                                                                     [replan: parse_and_discover -> ...]
+                                                                     [max_replans/success: summarize -> END]
 
-    Optimizations vs original:
-    1. guard + parse merged into one LLM call (saves ~2s)
-    2. discovery runs in parallel with LLM (saves ~3s)
-    3. search/detect tasks skip reflection + LLM summarize (saves ~5s)
+    Only 1 LLM call (parse with integrated guard).
+    Reflection is rule-based (no LLM). Summarize is lightweight text (no LLM).
     """
     graph = StateGraph(PlannerState)
 
     # Nodes
-    graph.add_node("guard_parse_discover", guard_parse_discover)
+    graph.add_node("parse_and_discover", parse_and_discover)
     graph.add_node("route_task", route_task)
     graph.add_node("execute_task", execute_task)
     graph.add_node("reflection", reflection)
@@ -1048,26 +889,26 @@ def build_planner_graph():
     graph.add_node("handle_error", handle_error)
 
     # Edges
-    graph.add_edge(START, "guard_parse_discover")
+    graph.add_edge(START, "parse_and_discover")
 
-    graph.add_conditional_edges("guard_parse_discover", after_intent_guard, {
+    graph.add_conditional_edges("parse_and_discover", after_intent_guard, {
         "continue": "route_task",
         "rejected": "handle_error",
     })
 
     graph.add_edge("route_task", "execute_task")
 
-    # After execute: search/detect tasks skip reflection (Pi decides actions)
+    # After execute: success → summarize, all failed → reflection (rule-based replan)
     graph.add_conditional_edges("execute_task", after_execute, {
+        "summarize": "summarize",
         "reflect": "reflection",
-        "skip_reflect": "summarize",
     })
 
     graph.add_edge("reflection", "check_status")
 
     graph.add_conditional_edges("check_status", after_check_status, {
         "success": "summarize",
-        "replan": "guard_parse_discover",   # loop back (only re-discovers on iteration > 1)
+        "replan": "parse_and_discover",
         "max_replans": "summarize",
         "error": "handle_error",
     })
